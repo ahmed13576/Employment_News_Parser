@@ -12,10 +12,30 @@ function asScore(value: unknown): number | undefined {
   return Math.min(5, Math.max(1, Math.round(n)));
 }
 
+function isPlaceholder(value: string): boolean {
+  return !value.trim() || value.trim().toLowerCase() === "not specified";
+}
+
+function isNoJobsResponse(text: string): boolean {
+  const normalized = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return true;
+  return (
+    /^(there are )?no (jobs?|recruitment|advertisements?|ads)\b/.test(normalized) ||
+    /\bno (job notifications?|jobs?|recruitment ads?) (were |was )?(found|present|detected)\b/.test(
+      normalized,
+    ) ||
+    normalized === "none"
+  );
+}
+
 export function parseJsonResponse(text: string): JobNotification[] {
   let cleaned = text.trim();
   if (!cleaned) {
-    throw new Error("Model returned an empty response");
+    return [];
   }
 
   if (cleaned.startsWith("```")) {
@@ -28,6 +48,9 @@ export function parseJsonResponse(text: string): JobNotification[] {
   const startIdx = cleaned.indexOf("[");
   const endIdx = cleaned.lastIndexOf("]");
   if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) {
+    if (isNoJobsResponse(cleaned)) {
+      return [];
+    }
     throw new Error("Model response did not contain a JSON array");
   }
 
@@ -71,6 +94,15 @@ export function dedupeJobs(jobs: JobNotification[]): JobNotification[] {
   const unique: JobNotification[] = [];
 
   for (const job of jobs) {
+    const identifiersMissing =
+      isPlaceholder(job.organizationName) &&
+      isPlaceholder(job.advertisementNo) &&
+      isPlaceholder(job.enReference);
+    if (identifiersMissing) {
+      unique.push(job);
+      continue;
+    }
+
     const key = [
       job.organizationName,
       job.advertisementNo,

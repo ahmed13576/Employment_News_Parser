@@ -17,8 +17,13 @@ describe("parseJsonResponse", () => {
     assert.deepEqual(parseJsonResponse("[]"), []);
   });
 
-  it("throws when the model returns no JSON array", () => {
-    assert.throws(() => parseJsonResponse("no jobs here"), /JSON array/);
+  it("returns an empty list when the model says no jobs were found", () => {
+    assert.deepEqual(parseJsonResponse(""), []);
+    assert.deepEqual(parseJsonResponse("No job notifications found on this page."), []);
+  });
+
+  it("throws when the model returns unrelated prose", () => {
+    assert.throws(() => parseJsonResponse("I cannot extract this document."), /JSON array/);
   });
 
   it("clamps relevance scores", () => {
@@ -36,6 +41,17 @@ describe("dedupeJobs", () => {
     ]`);
     const unique = dedupeJobs(jobs);
     assert.equal(unique.length, 2);
+    assert.equal(unique[1].sno, 2);
+  });
+
+  it("keeps incomplete ads that only share a post title", () => {
+    const jobs = parseJsonResponse(`[
+      {"post_name":"Clerk"},
+      {"post_name":"Clerk"}
+    ]`);
+    const unique = dedupeJobs(jobs);
+    assert.equal(unique.length, 2);
+    assert.equal(unique[0].organizationName, "Not specified");
     assert.equal(unique[1].sno, 2);
   });
 });

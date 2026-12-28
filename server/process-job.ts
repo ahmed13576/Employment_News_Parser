@@ -146,6 +146,5 @@ export async function processJobAsync(
 function failJob(job: ProcessingJob, err: unknown): void {
   job.status = "error";
   job.error = publicErrorMessage(err);
-  job.pdfBuffer = Buffer.alloc(0);
   sendProgress(job, "error", { message: job.error });
 }

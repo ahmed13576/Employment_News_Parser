@@ -1,9 +1,16 @@
 import type { Express, NextFunction, Request, Response } from "express";
 import { rateLimit } from "express-rate-limit";
 
+function shouldTrustProxy(): boolean {
+  const value = process.env.TRUST_PROXY?.trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes";
+}
+
 export function applySecurity(app: Express): void {
   app.disable("x-powered-by");
-  app.set("trust proxy", 1);
+  if (shouldTrustProxy()) {
+    app.set("trust proxy", 1);
+  }
 
   app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -35,6 +42,7 @@ export function applySecurity(app: Express): void {
     limit: 40,
     standardHeaders: true,
     legacyHeaders: false,
+    validate: { xForwardedForHeader: shouldTrustProxy() },
     message: { error: "Too many requests. Wait a minute and try again." },
   });
 

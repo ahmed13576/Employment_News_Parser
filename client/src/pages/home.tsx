@@ -269,6 +269,10 @@ export default function Home() {
     setStatusMsg("Uploading PDF...");
     setProgress(2);
     setLiveJobs([]);
+    setPageErrors([]);
+    setResults([]);
+    setJobsFound(0);
+    setErrorMsg("");
 
     // Scroll to progress panel
     setTimeout(() => {

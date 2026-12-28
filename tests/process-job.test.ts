@@ -38,5 +38,28 @@ describe("processJobAsync", () => {
 
     const job = getJob(jobId);
     assert.equal(job?.status, "error");
+    assert.ok(job?.pdfBuffer.length);
+  });
+
+  it("retries a failed job after the API key is corrected", async () => {
+    resetJobsForTests();
+    const pdf = await makePdf(1);
+    const { jobId } = createJob(pdf);
+
+    await assert.rejects(
+      () =>
+        processJobAsync(jobId, "bad-key-123", "google", undefined, undefined, async () => {
+          throw new Error("API key not valid");
+        }),
+      /API key not valid/,
+    );
+
+    await processJobAsync(jobId, "good-key-123", "google", undefined, undefined, async () =>
+      parseJsonResponse('[{"organization_name":"UPSC","post_name":"Officer"}]'),
+    );
+
+    const job = getJob(jobId);
+    assert.equal(job?.status, "completed");
+    assert.equal(job?.results.length, 1);
   });
 });

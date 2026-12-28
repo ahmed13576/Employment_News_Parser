@@ -70,11 +70,12 @@ Jobs live in memory and expire after one hour. Restarting the server drops unfin
 
 ## Privacy and security
 
-- PDF bytes stay in memory for the job, then the source buffer is cleared.
+- PDF bytes stay in memory until the job completes or expires. Failed jobs keep the PDF so the same job can be retried.
 - API keys are redacted from error messages.
 - Gemini requests send the key in the `x-goog-api-key` header, not the URL.
 - Uploads must be real PDFs (`%PDF-` header), not just a `.pdf` filename.
 - `/api` routes are rate limited.
+- Set `TRUST_PROXY=1` only when a reverse proxy is in front of the app. Leave it unset for direct connections, including the published Docker port.
 
 Do not commit API keys. This repository does not use a server-side provider key.
 
