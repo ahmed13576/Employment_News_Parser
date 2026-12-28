@@ -2,7 +2,8 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
-import type { LookupFunction } from "node:net";
+import type { LookupFunction, Socket } from "node:net";
+import type { TLSSocket } from "node:tls";
 import type { InferenceConfig } from "@shared/schema";
 import {
   DEFAULT_MAX_TOKENS,
@@ -230,6 +231,14 @@ function responseFromIncoming(status: number, headers: Headers, body: Buffer): R
   return new Response(body, { status, headers });
 }
 
+function socketSetupComplete(socket: Socket, httpsRequest: boolean): boolean {
+  if (httpsRequest) {
+    const tlsSocket = socket as TLSSocket & { secureConnecting?: boolean };
+    return !socket.connecting && tlsSocket.secureConnecting === false;
+  }
+  return !socket.connecting;
+}
+
 function requestPinnedAddress(
   target: SafeTarget,
   pinned: { address: string; family: 4 | 6 },
@@ -237,6 +246,7 @@ function requestPinnedAddress(
   body: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  connectTimeoutMs = CONNECT_TIMEOUT_MS,
 ): Promise<Response> {
   const url = new URL(target.url);
   const transport = url.protocol === "https:" ? https : http;
@@ -262,10 +272,16 @@ function requestPinnedAddress(
     let requestTimer: NodeJS.Timeout | undefined;
     const req = transport.request(requestOptions);
 
+    const clearConnectTimer = () => {
+      if (!connectTimer) return;
+      clearTimeout(connectTimer);
+      connectTimer = undefined;
+    };
+
     const finish = (action: () => void) => {
       if (settled) return;
       settled = true;
-      if (connectTimer) clearTimeout(connectTimer);
+      clearConnectTimer();
       if (requestTimer) clearTimeout(requestTimer);
       signal?.removeEventListener("abort", onAbort);
       action();
@@ -288,17 +304,24 @@ function requestPinnedAddress(
 
     connectTimer = setTimeout(() => {
       fail(new Error("Inference request timed out"));
-    }, Math.min(CONNECT_TIMEOUT_MS, timeoutMs));
+    }, Math.min(connectTimeoutMs, timeoutMs));
 
     requestTimer = setTimeout(() => {
       fail(new Error("Inference request timed out"));
     }, timeoutMs);
 
-    req.on("response", (res) => {
-      if (connectTimer) {
-        clearTimeout(connectTimer);
-        connectTimer = undefined;
+    const httpsRequest = url.protocol === "https:";
+    req.on("socket", (socket) => {
+      const onConnected = () => clearConnectTimer();
+      if (socketSetupComplete(socket, httpsRequest)) {
+        onConnected();
+        return;
       }
+      socket.once(httpsRequest ? "secureConnect" : "connect", onConnected);
+    });
+
+    req.on("response", (res) => {
+      clearConnectTimer();
 
       const remote = res.socket.remoteAddress;
       if (!remote || isBlockedAddress(remote, target.allowLoopback)) {
@@ -342,6 +365,7 @@ async function requestPinned(
   body: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  connectTimeoutMs = CONNECT_TIMEOUT_MS,
 ): Promise<Response> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
@@ -351,7 +375,15 @@ async function requestPinned(
       throw new Error("Inference request timed out");
     }
     try {
-      return await requestPinnedAddress(target, pinned, headers, body, remaining, signal);
+      return await requestPinnedAddress(
+        target,
+        pinned,
+        headers,
+        body,
+        remaining,
+        signal,
+        connectTimeoutMs,
+      );
     } catch (error) {
       lastError = error;
       if (error instanceof Error && /blocked address/.test(error.message)) {
@@ -364,7 +396,13 @@ async function requestPinned(
 
 export async function postInference(
   baseUrl: string,
-  init: { apiKey: string; body: string; timeoutMs?: number; signal?: AbortSignal },
+  init: {
+    apiKey: string;
+    body: string;
+    timeoutMs?: number;
+    connectTimeoutMs?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<Response> {
   const allowLoopback = userEnteredLoopbackUrl(baseUrl);
   let currentUrl = chatCompletionsUrl(baseUrl);
@@ -396,7 +434,14 @@ export async function postInference(
       headers.Authorization = `Bearer ${init.apiKey}`;
     }
 
-    const response = await requestPinned(target, headers, init.body, remaining, init.signal);
+    const response = await requestPinned(
+      target,
+      headers,
+      init.body,
+      remaining,
+      init.signal,
+      init.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+    );
     if (response.status < 300 || response.status >= 400) {
       return response;
     }

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -481,6 +482,60 @@ describe("extractFromPdf", () => {
     } finally {
       await new Promise<void>((resolve, reject) => {
         empty.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("accepts a delayed header response after the connect timeout", async () => {
+    const delayed = createServer((_req, res) => {
+      setTimeout(() => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"choices":[{"message":{"content":"[]"}}]}');
+      }, 400);
+    });
+    await new Promise<void>((resolve) => delayed.listen(0, "127.0.0.1", () => resolve()));
+    const address = delayed.address() as AddressInfo;
+    try {
+      const response = await postInference(`http://127.0.0.1:${address.port}/v1`, {
+        apiKey: "session-secret-key",
+        body: "{}",
+        timeoutMs: 2000,
+        connectTimeoutMs: 150,
+      });
+      assert.equal(response.status, 200);
+      assert.match(await response.text(), /choices/);
+    } finally {
+      delayed.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        delayed.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("times out a stalled connection setup and does not wait for the request timeout", async () => {
+    const held: Array<{ destroy: () => void }> = [];
+    const stalledSetup = createTcpServer((socket) => {
+      held.push(socket);
+    });
+    await new Promise<void>((resolve) => stalledSetup.listen(0, "127.0.0.1", () => resolve()));
+    const address = stalledSetup.address() as AddressInfo;
+    const started = Date.now();
+    try {
+      await assert.rejects(
+        () =>
+          postInference(`https://127.0.0.1:${address.port}/v1`, {
+            apiKey: "session-secret-key",
+            body: "{}",
+            timeoutMs: 2000,
+            connectTimeoutMs: 200,
+          }),
+        /timed out/,
+      );
+      assert.ok(Date.now() - started < 1200);
+    } finally {
+      for (const socket of held) socket.destroy();
+      await new Promise<void>((resolve, reject) => {
+        stalledSetup.close((err) => (err ? reject(err) : resolve()));
       });
     }
   });
