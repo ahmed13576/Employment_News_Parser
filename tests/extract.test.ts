@@ -3,7 +3,11 @@ import { createServer, type Server } from "node:http";
 import { after, before, describe, it } from "node:test";
 import type { AddressInfo } from "node:net";
 import { extractFromPdf } from "../server/extract";
-import { chatCompletionsUrl, requireInferenceConfig } from "../server/inference";
+import {
+  assertSafeInferenceUrl,
+  chatCompletionsUrl,
+  requireInferenceConfig,
+} from "../server/inference";
 import { makePdf } from "./helpers";
 
 describe("inference config", () => {
@@ -24,6 +28,26 @@ describe("inference config", () => {
     assert.equal(
       chatCompletionsUrl("http://127.0.0.1:8080/v1/chat/completions"),
       "http://127.0.0.1:8080/v1/chat/completions",
+    );
+    assert.equal(
+      chatCompletionsUrl("https://example.com/v1?api-version=2024-10-21"),
+      "https://example.com/v1/chat/completions?api-version=2024-10-21",
+    );
+  });
+
+  it("allows localhost and public hosts, and rejects private or metadata addresses", async () => {
+    await assert.doesNotReject(() => assertSafeInferenceUrl("http://127.0.0.1:8080/v1"));
+    await assert.doesNotReject(() => assertSafeInferenceUrl("http://localhost:8080/v1"));
+    await assert.doesNotReject(() => assertSafeInferenceUrl("https://example.com/v1"));
+    await assert.rejects(
+      () => assertSafeInferenceUrl("http://169.254.169.254/latest"),
+      /blocked address/,
+    );
+    await assert.rejects(() => assertSafeInferenceUrl("http://10.0.0.8/v1"), /blocked address/);
+    await assert.rejects(() => assertSafeInferenceUrl("http://192.168.1.20/v1"), /blocked address/);
+    await assert.rejects(
+      () => assertSafeInferenceUrl("http://metadata.google.internal/"),
+      /not allowed/,
     );
   });
 });
@@ -88,5 +112,93 @@ describe("extractFromPdf", () => {
     assert.equal(lastBody?.max_tokens, 2048);
     const messages = lastBody?.messages as Array<{ content: string }>;
     assert.match(messages[0]?.content ?? "", /UPSC recruitment Officer/);
+  });
+
+  it("does not echo an upstream error body", async () => {
+    const failing = createServer((_req, res) => {
+      res.statusCode = 401;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: { message: "secret-upstream-detail" } }));
+    });
+    await new Promise<void>((resolve) => failing.listen(0, "127.0.0.1", () => resolve()));
+    const address = failing.address() as AddressInfo;
+    try {
+      const pdf = await makePdf(1, "UPSC recruitment Officer");
+      await assert.rejects(
+        () =>
+          extractFromPdf({
+            base64Pdf: pdf.toString("base64"),
+            prompt: "Extract jobs",
+            inference: {
+              baseUrl: `http://127.0.0.1:${address.port}/v1`,
+              apiKey: "session-secret-key",
+              model: "local-model",
+              temperature: 0.2,
+              maxTokens: 2048,
+            },
+          }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /Inference endpoint error \(401\)/);
+          assert.doesNotMatch(error.message, /secret-upstream-detail/);
+          return true;
+        },
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        failing.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("revalidates redirects and rejects a hop to a metadata address", async () => {
+    const redirector = createServer((_req, res) => {
+      res.statusCode = 302;
+      res.setHeader("Location", "http://169.254.169.254/latest/meta-data");
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", () => resolve()));
+    const address = redirector.address() as AddressInfo;
+    try {
+      const pdf = await makePdf(1, "UPSC recruitment Officer");
+      await assert.rejects(
+        () =>
+          extractFromPdf({
+            base64Pdf: pdf.toString("base64"),
+            prompt: "Extract jobs",
+            inference: {
+              baseUrl: `http://127.0.0.1:${address.port}/v1`,
+              apiKey: "session-secret-key",
+              model: "local-model",
+              temperature: 0.2,
+              maxTokens: 2048,
+            },
+          }),
+        /blocked address/,
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        redirector.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("fails a mixed batch when any page has no extractable text", async () => {
+    const pdf = await makePdf(2, "UPSC recruitment Officer", [2]);
+    await assert.rejects(
+      () =>
+        extractFromPdf({
+          base64Pdf: pdf.toString("base64"),
+          prompt: "Extract jobs",
+          inference: {
+            baseUrl: endpoint,
+            apiKey: "session-secret-key",
+            model: "local-model",
+            temperature: 0.2,
+            maxTokens: 2048,
+          },
+        }),
+      /Could not read text from page 2/,
+    );
   });
 });

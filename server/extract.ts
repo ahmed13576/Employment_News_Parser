@@ -1,5 +1,5 @@
 import type { InferenceConfig, JobNotification } from "@shared/schema";
-import { chatCompletionsUrl, requireInferenceConfig } from "./inference";
+import { postInference, requireInferenceConfig } from "./inference";
 import { PROVIDER_RETRIES, PROVIDER_TIMEOUT_MS } from "./limits";
 import { parseJsonResponse } from "./parse";
 import { extractPdfText } from "./pdf";
@@ -49,12 +49,8 @@ async function extractOnce(request: ExtractRequest): Promise<JobNotification[]> 
     throw new Error("Could not read text from this PDF batch. Try a text-based Employment News PDF.");
   }
 
-  const response = await fetch(chatCompletionsUrl(inference.baseUrl), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${inference.apiKey}`,
-    },
+  const response = await postInference(inference.baseUrl, {
+    apiKey: inference.apiKey,
     body: JSON.stringify({
       model: inference.model,
       temperature: inference.temperature,
@@ -70,18 +66,7 @@ async function extractOnce(request: ExtractRequest): Promise<JobNotification[]> 
 
   const rawBody = await response.text();
   if (!response.ok) {
-    let errorMsg = `Inference endpoint error (${response.status})`;
-    try {
-      const parsed = JSON.parse(rawBody) as { error?: { message?: string } | string };
-      if (typeof parsed?.error === "string" && parsed.error.trim()) {
-        errorMsg = parsed.error;
-      } else if (parsed?.error && typeof parsed.error === "object" && parsed.error.message) {
-        errorMsg = parsed.error.message;
-      }
-    } catch {
-      // Keep the status-based message.
-    }
-    throw new Error(publicErrorMessage(errorMsg));
+    throw new Error(`Inference endpoint error (${response.status})`);
   }
 
   let data: { choices?: Array<{ message?: { content?: unknown } }> };

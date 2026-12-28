@@ -15,7 +15,6 @@ const allowlist = [
   "multer",
   "nanoid",
   "nodemailer",
-  "pdfjs-dist",
   "stripe",
   "uuid",
   "ws",

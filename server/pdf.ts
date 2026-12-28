@@ -60,6 +60,11 @@ export async function extractPdfText(buffer: Buffer): Promise<string> {
         .join(" ")
         .replace(/\s+/g, " ")
         .trim();
+      if (!text) {
+        throw new Error(
+          `Could not read text from page ${pageNumber}. Try a text-based Employment News PDF.`,
+        );
+      }
       pages.push(`--- Page ${pageNumber} ---\n${text}`);
     }
     return pages.join("\n\n").trim();

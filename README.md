@@ -76,6 +76,7 @@ Process and retry fail closed if `baseUrl`, `apiKey`, or `model` is missing.
 - PDF bytes stay in memory for the job. The source buffer is cleared after a fully successful extraction, and kept when a job fails or some pages fail so retry can run.
 - API keys are redacted from error messages.
 - The inference request uses `Authorization: Bearer` and does not put the key in the URL.
+- Public OpenAI-compatible endpoints are allowed. Localhost is allowed for a local model. Private, link-local, and cloud metadata addresses are rejected. Redirects are revalidated before they are followed, and upstream error bodies are not returned to the client.
 - Uploads must be real PDFs (`%PDF-` header), not just a `.pdf` filename.
 - `/api` routes are rate limited.
 

@@ -150,6 +150,7 @@ export function registerRoutes(app: Express): void {
 
       const { baseUrl, apiKey, model, temperature, maxTokens, fieldFilter } = parsed.data;
       job.status = "processing";
+      job.fieldFilter = fieldFilter;
       job.error = undefined;
 
       const jobId = routeParam(req.params.jobId);

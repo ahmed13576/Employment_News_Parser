@@ -29,4 +29,9 @@ describe("PDF helpers", () => {
     const text = await extractPdfText(pdf);
     assert.match(text, /Employment News sample/);
   });
+
+  it("fails when a page has no extractable text", async () => {
+    const pdf = await makePdf(2, "Employment News sample", [2]);
+    await assert.rejects(() => extractPdfText(pdf), /Could not read text from page 2/);
+  });
 });

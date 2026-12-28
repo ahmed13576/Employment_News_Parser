@@ -100,4 +100,31 @@ describe("processJobAsync", () => {
     assert.ok((job?.results.length ?? 0) >= 2);
     assert.equal(job?.pdfBuffer.length, 0);
   });
+
+  it("clears a field filter on retry when the request omits it", async () => {
+    resetJobsForTests();
+    const pdf = await makePdf(4);
+    const { jobId } = createJob(pdf);
+    let calls = 0;
+
+    await processJobAsync(jobId, inference, "UPSC", async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error("batch timed out");
+      }
+      return parseJsonResponse('[{"organization_name":"UPSC","post_name":"Officer"}]');
+    });
+
+    let job = getJob(jobId);
+    assert.equal(job?.fieldFilter, "UPSC");
+    assert.ok(job?.pageErrors.length);
+
+    await retryFailedPagesAsync(jobId, inference, undefined, async () =>
+      parseJsonResponse('[{"organization_name":"ISRO","post_name":"Scientist"}]'),
+    );
+
+    job = getJob(jobId);
+    assert.equal(job?.fieldFilter, undefined);
+    assert.equal(job?.pageErrors.length, 0);
+  });
 });

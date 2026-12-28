@@ -214,6 +214,9 @@ export default function Home() {
     if (resultsData.status === "error") {
       throw new Error(resultsData.error || "Processing failed");
     }
+    if (resultsData.status !== "completed") {
+      throw new Error("Results are not ready yet");
+    }
     setResults(resultsData.results ?? []);
     setPageErrors(resultsData.pageErrors ?? []);
     setTotalPages(resultsData.totalPages ?? 0);
@@ -264,7 +267,6 @@ export default function Home() {
         setStatusMsg("PDF uploaded. Starting extraction...");
       }
 
-      const progressPromise = listenForJob(activeJobId);
       const processRes = await fetch(`./api/process/${activeJobId}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -273,11 +275,10 @@ export default function Home() {
         ),
       });
       if (!processRes.ok) {
-        closeSse();
         const err = await processRes.json().catch(() => ({ error: "Processing failed" }));
         throw new Error(err.error || "Processing failed");
       }
-      await progressPromise;
+      await listenForJob(activeJobId);
       await loadResults(activeJobId);
       toast({
         title: "Extraction complete",
@@ -302,11 +303,9 @@ export default function Home() {
     startedAtRef.current = Date.now();
     setAppState("processing");
     setStatusMsg("Retrying failed pages...");
-    setPageErrors([]);
     setErrorMsg("");
 
     try {
-      const progressPromise = listenForJob(jobId);
       const retryRes = await fetch(`./api/retry/${jobId}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -315,16 +314,25 @@ export default function Home() {
         ),
       });
       if (!retryRes.ok) {
-        closeSse();
         const err = await retryRes.json().catch(() => ({ error: "Retry failed" }));
         throw new Error(err.error || "Retry failed");
       }
-      await progressPromise;
+      setPageErrors([]);
+      await listenForJob(jobId);
       await loadResults(jobId);
     } catch (err: unknown) {
       closeSse();
-      setAppState("error");
-      setErrorMsg(err instanceof Error ? err.message : "Retry failed");
+      try {
+        await loadResults(jobId);
+        toast({
+          title: "Retry failed",
+          description: err instanceof Error ? err.message : "Retry failed",
+          variant: "destructive",
+        });
+      } catch {
+        setAppState("error");
+        setErrorMsg(err instanceof Error ? err.message : "Retry failed");
+      }
     }
   }
 

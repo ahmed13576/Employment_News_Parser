@@ -114,6 +114,7 @@ async function finishJob(
 
   job.results = filteredResults;
   job.pageErrors = pageErrors;
+  job.fieldFilter = fieldFilter;
   job.progress = 95;
 
   sendProgress(job, "status", {
@@ -221,7 +222,8 @@ export async function retryFailedPagesAsync(
       message: `Retrying ${failedPages.length} failed page${failedPages.length === 1 ? "" : "s"}...`,
     });
 
-    const prompt = buildExtractionPrompt(fieldFilter ?? job.fieldFilter);
+    job.fieldFilter = fieldFilter;
+    const prompt = buildExtractionPrompt(fieldFilter);
     const batches = pageBatches(job.totalPages, failedPages);
     const outcome = await runBatches({
       job,
@@ -238,13 +240,13 @@ export async function retryFailedPagesAsync(
       job.status = "completed";
       sendProgress(job, "complete", {
         totalJobs: job.results.length,
-        fieldFilter: fieldFilter ?? job.fieldFilter,
+        fieldFilter,
         pageErrors: job.pageErrors.length,
       });
       return;
     }
 
-    await finishJob(job, outcome.results, outcome.pageErrors, fieldFilter ?? job.fieldFilter);
+    await finishJob(job, outcome.results, outcome.pageErrors, fieldFilter);
   } catch (err: unknown) {
     failJob(job, err);
     throw err;
