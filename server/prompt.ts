@@ -27,7 +27,7 @@ For each job notification found, extract these fields exactly:
 11. test_or_interview_type: Selection process (written test, interview, walk-in, etc.)
 12. website_url: Official website for more details
 13. en_reference: Employment News reference number (e.g., "EN 27/34")
-${safeFilter ? `\n14. relevance_score: How relevant is this job to "${safeFilter}"? (1=not relevant, 5=highly relevant)` : ""}
+${safeFilter ? `\n14. relevance_score: How relevant is this job to the field named below? (1=not relevant, 5=highly relevant)\nField of interest: ${JSON.stringify(safeFilter)}` : ""}
 
 Respond ONLY with a valid JSON array of objects. No markdown, no code blocks, no explanations. Just the raw JSON array.
 If no job notifications are found on this page, respond with an empty array: []

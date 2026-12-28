@@ -377,7 +377,14 @@ export default function Home() {
 
       // 4. Fetch results
       const resultsRes = await fetch(`./api/results/${newJobId}`);
+      if (!resultsRes.ok) {
+        const err = await resultsRes.json().catch(() => ({ error: "Could not load results" }));
+        throw new Error(err.error || "Could not load results");
+      }
       const resultsData = await resultsRes.json();
+      if (resultsData.status === "error") {
+        throw new Error(resultsData.error || "Processing failed");
+      }
       setResults(resultsData.results ?? []);
       setPageErrors(resultsData.pageErrors ?? []);
       setAppState("completed");

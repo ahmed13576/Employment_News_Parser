@@ -19,4 +19,4 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run build
-      - run: npm audit --omit=dev --audit-level=critical
+      - run: npm audit --omit=dev --audit-level=high
