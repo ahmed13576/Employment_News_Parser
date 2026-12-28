@@ -19,16 +19,22 @@ function isPlaceholder(value: string): boolean {
 function isNoJobsResponse(text: string): boolean {
   const normalized = text
     .toLowerCase()
+    .replace(/['’]/g, "")
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!normalized) return true;
-  return (
-    /^(there are )?no (jobs?|recruitment|advertisements?|ads)\b/.test(normalized) ||
-    /\bno (job notifications?|jobs?|recruitment ads?) (were |was )?(found|present|detected)\b/.test(
+  if (
+    /\b(cannot|cant|could not|couldnt|unable|failed|failure|error|unreadable|not readable|blurry|illegible|unread)\b/.test(
       normalized,
-    ) ||
-    normalized === "none"
+    )
+  ) {
+    return false;
+  }
+  return (
+    /^(there are )?no (job notifications?|jobs?|recruitment ads?|advertisements?|ads)( (were |was )?(found|present|detected))?( on this page)?$/.test(
+      normalized,
+    ) || normalized === "none"
   );
 }
 

@@ -26,6 +26,21 @@ describe("parseJsonResponse", () => {
     assert.throws(() => parseJsonResponse("I cannot extract this document."), /JSON array/);
   });
 
+  it("throws when no-jobs prose also says the page could not be read", () => {
+    assert.throws(
+      () => parseJsonResponse("No jobs could be extracted because the page could not be read."),
+      /JSON array/,
+    );
+    assert.throws(
+      () => parseJsonResponse("No advertisements were found because the PDF was unreadable."),
+      /JSON array/,
+    );
+    assert.throws(
+      () => parseJsonResponse("I cannot read this page. No jobs were found."),
+      /JSON array/,
+    );
+  });
+
   it("clamps relevance scores", () => {
     const jobs = parseJsonResponse('[{"organization_name":"X","relevance_score":9}]');
     assert.equal(jobs[0].relevanceScore, 5);

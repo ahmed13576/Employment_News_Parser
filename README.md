@@ -66,7 +66,7 @@ GitHub Pages cannot host this app. It needs the Node server for upload, extracti
 | `GET` | `/api/results/:jobId` | Extracted jobs as JSON |
 | `GET` | `/api/download/:jobId` | Excel download |
 
-Jobs live in memory and expire after one hour. Restarting the server drops unfinished jobs.
+Jobs live in memory and expire after one hour. Finished jobs stay until that TTL so results can be fetched and failed jobs can be retried. At most 40 uploaded or processing jobs can be active at once. Restarting the server drops unfinished jobs.
 
 ## Privacy and security
 

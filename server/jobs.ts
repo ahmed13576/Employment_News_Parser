@@ -4,27 +4,21 @@ import { JOB_TTL_MS, MAX_JOBS } from "./limits";
 
 const jobs = new Map<string, ProcessingJob>();
 
-function isFinished(job: ProcessingJob): boolean {
-  return job.status === "completed" || job.status === "error";
+function isActive(job: ProcessingJob): boolean {
+  return job.status === "uploaded" || job.status === "processing";
 }
 
-function evictFinishedJobsIfNeeded(): void {
-  if (jobs.size < MAX_JOBS) return;
-
-  const finished = Array.from(jobs.entries())
-    .filter(([, job]) => isFinished(job))
-    .sort((left, right) => left[1].createdAt - right[1].createdAt);
-
-  for (const [jobId] of finished) {
-    if (jobs.size < MAX_JOBS) break;
-    jobs.delete(jobId);
+function activeJobCount(): number {
+  let count = 0;
+  for (const job of Array.from(jobs.values())) {
+    if (isActive(job)) count += 1;
   }
+  return count;
 }
 
 export function createJob(pdfBuffer: Buffer): { jobId: string; job: ProcessingJob } {
   sweepExpiredJobs();
-  evictFinishedJobsIfNeeded();
-  if (jobs.size >= MAX_JOBS) {
+  if (activeJobCount() >= MAX_JOBS) {
     throw Object.assign(new Error("Too many jobs in progress. Try again later."), { status: 429 });
   }
 
