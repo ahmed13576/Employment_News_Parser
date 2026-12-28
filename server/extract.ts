@@ -9,6 +9,7 @@ export interface ExtractRequest {
   base64Pdf: string;
   prompt: string;
   inference: InferenceConfig;
+  pageNumbers?: number[];
 }
 
 export type Extractor = (request: ExtractRequest) => Promise<JobNotification[]>;
@@ -44,7 +45,7 @@ function messageText(content: unknown): string {
 async function extractOnce(request: ExtractRequest): Promise<JobNotification[]> {
   const inference = requireInferenceConfig(request.inference);
   const pdfBuffer = Buffer.from(request.base64Pdf, "base64");
-  const documentText = await extractPdfText(pdfBuffer);
+  const documentText = await extractPdfText(pdfBuffer, request.pageNumbers);
   if (!documentText.replace(/--- Page \d+ ---/g, "").trim()) {
     throw new Error("Could not read text from this PDF batch. Try a text-based Employment News PDF.");
   }

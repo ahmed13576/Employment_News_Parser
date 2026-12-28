@@ -43,7 +43,7 @@ export async function extractPageBatch(
   return Buffer.from(bytes);
 }
 
-export async function extractPdfText(buffer: Buffer): Promise<string> {
+export async function extractPdfText(buffer: Buffer, pageNumbers?: number[]): Promise<string> {
   const loadingTask = getDocument({
     data: new Uint8Array(buffer),
     useSystemFonts: true,
@@ -60,12 +60,13 @@ export async function extractPdfText(buffer: Buffer): Promise<string> {
         .join(" ")
         .replace(/\s+/g, " ")
         .trim();
+      const documentPage = pageNumbers?.[pageNumber - 1] ?? pageNumber;
       if (!text) {
         throw new Error(
-          `Could not read text from page ${pageNumber}. Try a text-based Employment News PDF.`,
+          `Could not read text from page ${documentPage}. Try a text-based Employment News PDF.`,
         );
       }
-      pages.push(`--- Page ${pageNumber} ---\n${text}`);
+      pages.push(`--- Page ${documentPage} ---\n${text}`);
     }
     return pages.join("\n\n").trim();
   } finally {

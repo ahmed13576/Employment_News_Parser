@@ -101,6 +101,23 @@ describe("processJobAsync", () => {
     assert.equal(job?.pdfBuffer.length, 0);
   });
 
+  it("passes original document page numbers into each batch extract", async () => {
+    resetJobsForTests();
+    const pdf = await makePdf(4);
+    const { jobId } = createJob(pdf);
+    const seen: number[][] = [];
+
+    await processJobAsync(jobId, inference, undefined, async (request) => {
+      seen.push(request.pageNumbers ?? []);
+      return parseJsonResponse('[{"organization_name":"UPSC","post_name":"Officer"}]');
+    });
+
+    assert.deepEqual(seen, [
+      [1, 2, 3],
+      [4],
+    ]);
+  });
+
   it("clears a field filter on retry when the request omits it", async () => {
     resetJobsForTests();
     const pdf = await makePdf(4);

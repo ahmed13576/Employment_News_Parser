@@ -63,6 +63,7 @@ async function runBatches(options: {
         base64Pdf,
         prompt,
         inference,
+        pageNumbers: batchPageNums,
       });
       successfulBatches += 1;
 

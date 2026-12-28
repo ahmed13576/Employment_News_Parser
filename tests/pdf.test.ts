@@ -34,4 +34,11 @@ describe("PDF helpers", () => {
     const pdf = await makePdf(2, "Employment News sample", [2]);
     await assert.rejects(() => extractPdfText(pdf), /Could not read text from page 2/);
   });
+
+  it("reports the original document page for a textless batch page", async () => {
+    const pdf = await makePdf(4, "Employment News sample", [4]);
+    const doc = await loadPdf(pdf);
+    const batch = await extractPageBatch(doc, [3]);
+    await assert.rejects(() => extractPdfText(batch, [4]), /Could not read text from page 4/);
+  });
 });

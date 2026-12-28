@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { AddressInfo } from "node:net";
 import { extractFromPdf } from "../server/extract";
 import {
   assertSafeInferenceUrl,
+  assertSafeRequestUrl,
   chatCompletionsUrl,
   requireInferenceConfig,
+  resolveSafeTarget,
+  shouldSendInferenceAuth,
+  unwrapMappedIpv4,
+  userEnteredLoopbackUrl,
 } from "../server/inference";
 import { makePdf } from "./helpers";
 
@@ -49,6 +59,42 @@ describe("inference config", () => {
       () => assertSafeInferenceUrl("http://metadata.google.internal/"),
       /not allowed/,
     );
+  });
+
+  it("unwraps dotted and hex IPv4-mapped IPv6 addresses", () => {
+    assert.equal(unwrapMappedIpv4("::ffff:169.254.169.254"), "169.254.169.254");
+    assert.equal(unwrapMappedIpv4("::ffff:a9fe:a9fe"), "169.254.169.254");
+    assert.equal(unwrapMappedIpv4("0:0:0:0:0:ffff:a9fe:a9fe"), "169.254.169.254");
+  });
+
+  it("rejects mapped metadata addresses and public-to-loopback hops", async () => {
+    await assert.rejects(
+      () => assertSafeInferenceUrl("http://[::ffff:a9fe:a9fe]/latest"),
+      /blocked address/,
+    );
+    await assert.rejects(
+      () => assertSafeRequestUrl("http://127.0.0.1:8080/v1/chat/completions", false),
+      /blocked address/,
+    );
+    await assert.doesNotReject(() =>
+      assertSafeRequestUrl("http://127.0.0.1:8080/v1/chat/completions", true),
+    );
+  });
+
+  it("keeps the API key on a same-host redirect and drops it for a different host", () => {
+    assert.equal(shouldSendInferenceAuth("api.example.com", "api.example.com"), true);
+    assert.equal(shouldSendInferenceAuth("api.example.com", "other.example.com"), false);
+  });
+
+  it("allows loopback only when the entered URL is loopback", () => {
+    assert.equal(userEnteredLoopbackUrl("http://127.0.0.1:8080/v1"), true);
+    assert.equal(userEnteredLoopbackUrl("http://localhost:8080/v1"), true);
+    assert.equal(userEnteredLoopbackUrl("https://example.com/v1"), false);
+  });
+
+  it("pins the checked address for a literal loopback host", async () => {
+    const target = await resolveSafeTarget("http://127.0.0.1:8080/v1/chat/completions", true);
+    assert.deepEqual(target.addresses, [{ address: "127.0.0.1", family: 4 }]);
   });
 });
 
@@ -200,5 +246,191 @@ describe("extractFromPdf", () => {
         }),
       /Could not read text from page 2/,
     );
+  });
+
+  it("names the original document page when a batch page has no text", async () => {
+    const pdf = await makePdf(1, "UPSC recruitment Officer", [1]);
+    await assert.rejects(
+      () =>
+        extractFromPdf({
+          base64Pdf: pdf.toString("base64"),
+          prompt: "Extract jobs",
+          pageNumbers: [4],
+          inference: {
+            baseUrl: endpoint,
+            apiKey: "session-secret-key",
+            model: "local-model",
+            temperature: 0.2,
+            maxTokens: 2048,
+          },
+        }),
+      /Could not read text from page 4/,
+    );
+  });
+
+  it("keeps Authorization on a same-host redirect", async () => {
+    let redirectedAuth = "";
+    const target = createServer((req, res) => {
+      redirectedAuth = String(req.headers.authorization || "");
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: '[{"organization_name":"UPSC","post_name":"Officer"}]' } }],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", () => resolve()));
+    const targetPort = (target.address() as AddressInfo).port;
+
+    const redirector = createServer((_req, res) => {
+      res.statusCode = 307;
+      res.setHeader("Location", `http://127.0.0.1:${targetPort}/v1/chat/completions`);
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", () => resolve()));
+    const redirectPort = (redirector.address() as AddressInfo).port;
+
+    try {
+      const pdf = await makePdf(1, "UPSC recruitment Officer");
+      const jobs = await extractFromPdf({
+        base64Pdf: pdf.toString("base64"),
+        prompt: "Extract jobs",
+        inference: {
+          baseUrl: `http://127.0.0.1:${redirectPort}/v1`,
+          apiKey: "session-secret-key",
+          model: "local-model",
+          temperature: 0.2,
+          maxTokens: 2048,
+        },
+      });
+      assert.equal(jobs.length, 1);
+      assert.equal(redirectedAuth, "Bearer session-secret-key");
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        redirector.close((err) => (err ? reject(err) : resolve()));
+      });
+      await new Promise<void>((resolve, reject) => {
+        target.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("does not send the API key to a different redirect host", async () => {
+    let redirectedAuth = "unset";
+    const target = createServer((req, res) => {
+      redirectedAuth = String(req.headers.authorization || "");
+      res.statusCode = 401;
+      res.end(JSON.stringify({ error: { message: "missing key" } }));
+    });
+    await new Promise<void>((resolve) => target.listen(0, () => resolve()));
+    const targetPort = (target.address() as AddressInfo).port;
+
+    const redirector = createServer((_req, res) => {
+      res.statusCode = 307;
+      res.setHeader("Location", `http://localhost:${targetPort}/v1/chat/completions`);
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", () => resolve()));
+    const redirectPort = (redirector.address() as AddressInfo).port;
+
+    try {
+      const pdf = await makePdf(1, "UPSC recruitment Officer");
+      await assert.rejects(
+        () =>
+          extractFromPdf({
+            base64Pdf: pdf.toString("base64"),
+            prompt: "Extract jobs",
+            inference: {
+              baseUrl: `http://127.0.0.1:${redirectPort}/v1`,
+              apiKey: "session-secret-key",
+              model: "local-model",
+              temperature: 0.2,
+              maxTokens: 2048,
+            },
+          }),
+        /Inference endpoint error \(401\)/,
+      );
+      assert.equal(redirectedAuth, "");
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        redirector.close((err) => (err ? reject(err) : resolve()));
+      });
+      await new Promise<void>((resolve, reject) => {
+        target.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("keeps Authorization on a same-host http to https redirect", async () => {
+    const certDir = mkdtempSync(join(tmpdir(), "parser-tls-"));
+    const keyPath = join(certDir, "key.pem");
+    const certPath = join(certDir, "cert.pem");
+    execFileSync("openssl", [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-nodes",
+      "-subj",
+      "/CN=127.0.0.1",
+    ]);
+
+    let redirectedAuth = "";
+    const httpsServer = createHttpsServer(
+      { key: readFileSync(keyPath), cert: readFileSync(certPath) },
+      (req, res) => {
+        redirectedAuth = String(req.headers.authorization || "");
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: '[{"organization_name":"UPSC","post_name":"Officer"}]' } }],
+          }),
+        );
+      },
+    );
+    await new Promise<void>((resolve) => httpsServer.listen(0, "127.0.0.1", () => resolve()));
+    const httpsPort = (httpsServer.address() as AddressInfo).port;
+
+    const redirector = createServer((_req, res) => {
+      res.statusCode = 307;
+      res.setHeader("Location", `https://127.0.0.1:${httpsPort}/v1/chat/completions`);
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", () => resolve()));
+    const redirectPort = (redirector.address() as AddressInfo).port;
+
+    const previousTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    try {
+      const pdf = await makePdf(1, "UPSC recruitment Officer");
+      const jobs = await extractFromPdf({
+        base64Pdf: pdf.toString("base64"),
+        prompt: "Extract jobs",
+        inference: {
+          baseUrl: `http://127.0.0.1:${redirectPort}/v1`,
+          apiKey: "session-secret-key",
+          model: "local-model",
+          temperature: 0.2,
+          maxTokens: 2048,
+        },
+      });
+      assert.equal(jobs.length, 1);
+      assert.equal(redirectedAuth, "Bearer session-secret-key");
+    } finally {
+      if (previousTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previousTls;
+      await new Promise<void>((resolve, reject) => {
+        redirector.close((err) => (err ? reject(err) : resolve()));
+      });
+      await new Promise<void>((resolve, reject) => {
+        httpsServer.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
   });
 });
