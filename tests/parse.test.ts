@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { dedupeJobs, parseJsonResponse } from "../server/parse";
+
+describe("parseJsonResponse", () => {
+  it("parses a fenced JSON array", () => {
+    const jobs = parseJsonResponse(`\`\`\`json
+[{"organization_name":"UPSC","post_name":"Officer","advertisement_no":"A1","en_reference":"EN 1/1"}]
+\`\`\``);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].organizationName, "UPSC");
+    assert.equal(jobs[0].applicationStatus, "Not Applied");
+  });
+
+  it("returns an empty list for an empty array", () => {
+    assert.deepEqual(parseJsonResponse("[]"), []);
+  });
+
+  it("throws when the model returns no JSON array", () => {
+    assert.throws(() => parseJsonResponse("no jobs here"), /JSON array/);
+  });
+
+  it("clamps relevance scores", () => {
+    const jobs = parseJsonResponse('[{"organization_name":"X","relevance_score":9}]');
+    assert.equal(jobs[0].relevanceScore, 5);
+  });
+});
+
+describe("dedupeJobs", () => {
+  it("drops duplicate organization/ad/post/reference rows", () => {
+    const jobs = parseJsonResponse(`[
+      {"organization_name":"UPSC","advertisement_no":"A1","post_name":"Officer","en_reference":"EN 1"},
+      {"organization_name":"UPSC","advertisement_no":"A1","post_name":"Officer","en_reference":"EN 1"},
+      {"organization_name":"SSC","advertisement_no":"B2","post_name":"Clerk","en_reference":"EN 2"}
+    ]`);
+    const unique = dedupeJobs(jobs);
+    assert.equal(unique.length, 2);
+    assert.equal(unique[1].sno, 2);
+  });
+});
