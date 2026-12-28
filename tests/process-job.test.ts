@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createJob, getJob, resetJobsForTests } from "../server/jobs";
-import { processJobAsync } from "../server/process-job";
+import { processJobAsync, retryFailedPagesAsync } from "../server/process-job";
 import { parseJsonResponse } from "../server/parse";
 import { makePdf } from "./helpers";
+
+const inference = {
+  baseUrl: "http://127.0.0.1:9/v1",
+  apiKey: "test-key-123",
+  model: "test-model",
+  temperature: 0.1,
+  maxTokens: 1024,
+};
 
 describe("processJobAsync", () => {
   it("completes with injected extractor results and writes Excel", async () => {
@@ -11,7 +19,7 @@ describe("processJobAsync", () => {
     const pdf = await makePdf(2);
     const { jobId } = createJob(pdf);
 
-    await processJobAsync(jobId, "test-key-123", "google", undefined, "gemini-2.5-flash", async () =>
+    await processJobAsync(jobId, inference, undefined, async () =>
       parseJsonResponse('[{"organization_name":"UPSC","post_name":"Officer"}]'),
     );
 
@@ -30,10 +38,10 @@ describe("processJobAsync", () => {
 
     await assert.rejects(
       () =>
-        processJobAsync(jobId, "test-key-123", "anthropic", undefined, undefined, async () => {
-          throw new Error("provider down");
+        processJobAsync(jobId, inference, undefined, async () => {
+          throw new Error("endpoint down");
         }),
-      /provider down/,
+      /endpoint down/,
     );
 
     const job = getJob(jobId);
@@ -48,18 +56,48 @@ describe("processJobAsync", () => {
 
     await assert.rejects(
       () =>
-        processJobAsync(jobId, "bad-key-123", "google", undefined, undefined, async () => {
+        processJobAsync(jobId, { ...inference, apiKey: "bad-key-123" }, undefined, async () => {
           throw new Error("API key not valid");
         }),
       /API key not valid/,
     );
 
-    await processJobAsync(jobId, "good-key-123", "google", undefined, undefined, async () =>
+    await processJobAsync(jobId, inference, undefined, async () =>
       parseJsonResponse('[{"organization_name":"UPSC","post_name":"Officer"}]'),
     );
 
     const job = getJob(jobId);
     assert.equal(job?.status, "completed");
     assert.equal(job?.results.length, 1);
+  });
+
+  it("keeps the PDF buffer when some pages fail and retries those pages", async () => {
+    resetJobsForTests();
+    const pdf = await makePdf(4);
+    const { jobId } = createJob(pdf);
+    let calls = 0;
+
+    await processJobAsync(jobId, inference, undefined, async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error("batch timed out");
+      }
+      return parseJsonResponse('[{"organization_name":"UPSC","post_name":"Officer"}]');
+    });
+
+    let job = getJob(jobId);
+    assert.equal(job?.status, "completed");
+    assert.ok(job?.pageErrors.length);
+    assert.ok(job?.pdfBuffer.length);
+
+    await retryFailedPagesAsync(jobId, inference, undefined, async () =>
+      parseJsonResponse('[{"organization_name":"ISRO","post_name":"Scientist"}]'),
+    );
+
+    job = getJob(jobId);
+    assert.equal(job?.status, "completed");
+    assert.equal(job?.pageErrors.length, 0);
+    assert.ok((job?.results.length ?? 0) >= 2);
+    assert.equal(job?.pdfBuffer.length, 0);
   });
 });

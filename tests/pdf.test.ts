@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { extractPageBatch, isPdfBuffer, loadPdf } from "../server/pdf";
+import { extractPageBatch, extractPdfText, isPdfBuffer, loadPdf } from "../server/pdf";
 import { makePdf } from "./helpers";
 
 describe("PDF helpers", () => {
@@ -22,5 +22,11 @@ describe("PDF helpers", () => {
     const batch = await extractPageBatch(doc, [0, 1]);
     const batchDoc = await loadPdf(batch);
     assert.equal(batchDoc.getPageCount(), 2);
+  });
+
+  it("extracts text from PDF pages", async () => {
+    const pdf = await makePdf(1, "Employment News sample");
+    const text = await extractPdfText(pdf);
+    assert.match(text, /Employment News sample/);
   });
 });

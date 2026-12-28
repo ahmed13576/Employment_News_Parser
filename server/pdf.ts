@@ -1,4 +1,5 @@
 import { PDFDocument } from "pdf-lib";
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { MAX_PDF_PAGES } from "./limits";
 
 export function isPdfBuffer(buffer: Buffer): boolean {
@@ -40,4 +41,29 @@ export async function extractPageBatch(
   }
   const bytes = await subDoc.save();
   return Buffer.from(bytes);
+}
+
+export async function extractPdfText(buffer: Buffer): Promise<string> {
+  const loadingTask = getDocument({
+    data: new Uint8Array(buffer),
+    useSystemFonts: true,
+  });
+  const pdf = await loadingTask.promise;
+
+  try {
+    const pages: string[] = [];
+    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+      const page = await pdf.getPage(pageNumber);
+      const content = await page.getTextContent();
+      const text = content.items
+        .map((item) => ("str" in item ? String(item.str) : ""))
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      pages.push(`--- Page ${pageNumber} ---\n${text}`);
+    }
+    return pages.join("\n\n").trim();
+  } finally {
+    await loadingTask.destroy();
+  }
 }

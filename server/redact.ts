@@ -3,6 +3,7 @@ const SECRET_PATTERNS = [
   /sk-proj-[a-zA-Z0-9_-]+/g,
   /sk-[a-zA-Z0-9_-]{16,}/g,
   /AIza[0-9A-Za-z_-]{20,}/g,
+  /Bearer\s+[A-Za-z0-9._\-]+/gi,
   /key=[^&\s]+/gi,
 ];
 
