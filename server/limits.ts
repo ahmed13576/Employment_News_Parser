@@ -1,0 +1,9 @@
+export const MAX_PDF_BYTES = 50 * 1024 * 1024;
+export const MAX_PDF_PAGES = 80;
+export const MAX_JOBS = 40;
+export const JOB_TTL_MS = 60 * 60 * 1000;
+export const MAX_FIELD_FILTER_LENGTH = 120;
+export const JSON_BODY_LIMIT = "32kb";
+export const BATCH_SIZE = 3;
+export const PROVIDER_TIMEOUT_MS = 90_000;
+export const PROVIDER_RETRIES = 2;

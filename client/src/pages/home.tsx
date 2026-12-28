@@ -198,6 +198,7 @@ export default function Home() {
   const [jobsFound, setJobsFound] = useState(0);
   const [errorMsg, setErrorMsg] = useState("");
   const [results, setResults] = useState<JobNotification[]>([]);
+  const [pageErrors, setPageErrors] = useState<Array<{ pages: number[]; message: string }>>([]);
   const [liveJobs, setLiveJobs] = useState<
     Array<{ org: string; post: string; deadline: string; relevance?: number }>
   >([]);
@@ -224,6 +225,7 @@ export default function Home() {
     setErrorMsg("");
     setResults([]);
     setLiveJobs([]);
+    setPageErrors([]);
     setPdfFile(null);
   }
 
@@ -267,6 +269,10 @@ export default function Home() {
     setStatusMsg("Uploading PDF...");
     setProgress(2);
     setLiveJobs([]);
+    setPageErrors([]);
+    setResults([]);
+    setJobsFound(0);
+    setErrorMsg("");
 
     // Scroll to progress panel
     setTimeout(() => {
@@ -325,8 +331,11 @@ export default function Home() {
         });
 
         sse.addEventListener("pageError", (e) => {
-          const data = JSON.parse(e.data);
-          console.warn("Page error:", data.message);
+          const data = JSON.parse(e.data) as { pages?: number[]; message?: string };
+          setPageErrors((prev) => [
+            ...prev,
+            { pages: data.pages ?? [], message: data.message || "A page batch failed" },
+          ]);
         });
 
         sse.addEventListener("complete", (e) => {
@@ -372,8 +381,16 @@ export default function Home() {
 
       // 4. Fetch results
       const resultsRes = await fetch(`./api/results/${newJobId}`);
+      if (!resultsRes.ok) {
+        const err = await resultsRes.json().catch(() => ({ error: "Could not load results" }));
+        throw new Error(err.error || "Could not load results");
+      }
       const resultsData = await resultsRes.json();
+      if (resultsData.status === "error") {
+        throw new Error(resultsData.error || "Processing failed");
+      }
       setResults(resultsData.results ?? []);
+      setPageErrors(resultsData.pageErrors ?? []);
       setAppState("completed");
 
       toast({
@@ -537,7 +554,7 @@ export default function Home() {
                   AI Provider & API Key
                 </CardTitle>
                 <CardDescription className="text-xs">
-                  Your key is used directly and never stored on our servers
+                  Your key is sent to this server for the current job only and is not saved after processing
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-5">
@@ -817,6 +834,19 @@ export default function Home() {
                   </div>
                 )}
 
+                {pageErrors.length > 0 && (
+                  <div className="rounded-md border border-amber-400/40 bg-amber-50/60 dark:bg-amber-900/10 p-3 space-y-1">
+                    <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                      Some pages could not be read. Extraction continued with the rest.
+                    </p>
+                    {pageErrors.map((item, index) => (
+                      <p key={index} className="text-[11px] text-muted-foreground">
+                        Pages {item.pages.join(", ") || "?"}: {item.message}
+                      </p>
+                    ))}
+                  </div>
+                )}
+
                 {liveJobs.length > 0 && (
                   <div className="space-y-1.5">
                     <p className="text-xs font-medium text-muted-foreground">Recently extracted:</p>
@@ -1000,6 +1030,18 @@ export default function Home() {
                     </Table>
                   </ScrollArea>
                 </div>
+                {pageErrors.length > 0 && (
+                  <div className="rounded-md border border-amber-400/40 bg-amber-50/60 dark:bg-amber-900/10 p-3 mt-4 space-y-1">
+                    <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                      {pageErrors.length} page batch{pageErrors.length === 1 ? "" : "es"} failed. Review the Excel file against the original PDF.
+                    </p>
+                    {pageErrors.map((item, index) => (
+                      <p key={index} className="text-[11px] text-muted-foreground">
+                        Pages {item.pages.join(", ") || "?"}: {item.message}
+                      </p>
+                    ))}
+                  </div>
+                )}
                 <p className="text-[11px] text-muted-foreground mt-2 text-right">
                   Download the Excel file for full details including qualifications, eligibility, application method, and status tracker.
                 </p>
@@ -1030,7 +1072,7 @@ export default function Home() {
         <div className="max-w-6xl mx-auto px-4 sm:px-6 text-center">
           <p className="text-[11px] text-muted-foreground">
             Employment News Parser · Not affiliated with the Government of India ·
-            Your API key is used client-side and never stored
+            Your API key is sent to this server for the current job and is not stored afterward
           </p>
         </div>
       </footer>
