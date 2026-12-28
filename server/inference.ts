@@ -9,9 +9,12 @@ import {
   DEFAULT_TEMPERATURE,
   processRequestSchema,
 } from "@shared/schema";
+import { PROVIDER_TIMEOUT_MS } from "./limits";
 
 const BLOCKED_HOSTS = new Set(["metadata.google.internal", "metadata"]);
 const MAX_REDIRECTS = 3;
+const CONNECT_TIMEOUT_MS = 10_000;
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 export interface SafeTarget {
   url: string;
@@ -122,9 +125,20 @@ export function userEnteredLoopbackUrl(baseUrl: string): boolean {
   return isLoopbackHostname(hostnameOf(new URL(chatCompletionsUrl(baseUrl))));
 }
 
-export function shouldSendInferenceAuth(originalHostname: string, nextHostname: string): boolean {
-  return originalHostname.replace(/^\[|\]$/g, "").toLowerCase() ===
-    nextHostname.replace(/^\[|\]$/g, "").toLowerCase();
+export function shouldSendInferenceAuth(
+  original: { protocol: string; hostname: string },
+  next: { protocol: string; hostname: string },
+): boolean {
+  const sameHost =
+    original.hostname.replace(/^\[|\]$/g, "").toLowerCase() ===
+    next.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!sameHost) return false;
+  if (original.protocol === "https:" && next.protocol === "http:") return false;
+  return true;
+}
+
+export function isHttpsDowngrade(originalProtocol: string, nextProtocol: string): boolean {
+  return originalProtocol === "https:" && nextProtocol === "http:";
 }
 
 async function resolveHostAddresses(host: string): Promise<Array<{ address: string; family: 4 | 6 }>> {
@@ -197,11 +211,32 @@ function pinnedLookup(address: string, family: 4 | 6): LookupFunction {
   };
 }
 
+function headersFromIncoming(headers: http.IncomingHttpHeaders): Headers {
+  const responseHeaders = new Headers();
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value === "string") responseHeaders.set(key, value);
+    else if (Array.isArray(value)) responseHeaders.set(key, value.join(", "));
+  }
+  return responseHeaders;
+}
+
+function responseFromIncoming(status: number, headers: Headers, body: Buffer): Response {
+  if (!Number.isInteger(status) || status < 200 || status > 599) {
+    throw new Error("Inference endpoint returned an invalid status");
+  }
+  if (NULL_BODY_STATUSES.has(status)) {
+    return new Response(null, { status, headers });
+  }
+  return new Response(body, { status, headers });
+}
+
 function requestPinnedAddress(
   target: SafeTarget,
   pinned: { address: string; family: 4 | 6 },
   headers: Record<string, string>,
   body: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<Response> {
   const url = new URL(target.url);
   const transport = url.protocol === "https:" ? https : http;
@@ -222,31 +257,80 @@ function requestPinnedAddress(
   }
 
   return new Promise((resolve, reject) => {
-    const req = transport.request(requestOptions, (res) => {
+    let settled = false;
+    let connectTimer: NodeJS.Timeout | undefined;
+    let requestTimer: NodeJS.Timeout | undefined;
+    const req = transport.request(requestOptions);
+
+    const finish = (action: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (connectTimer) clearTimeout(connectTimer);
+      if (requestTimer) clearTimeout(requestTimer);
+      signal?.removeEventListener("abort", onAbort);
+      action();
+    };
+
+    const fail = (error: Error) => {
+      finish(() => {
+        req.destroy();
+        reject(error);
+      });
+    };
+
+    const onAbort = () => fail(new Error("Inference request timed out"));
+
+    if (signal?.aborted) {
+      fail(new Error("Inference request timed out"));
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    connectTimer = setTimeout(() => {
+      fail(new Error("Inference request timed out"));
+    }, Math.min(CONNECT_TIMEOUT_MS, timeoutMs));
+
+    requestTimer = setTimeout(() => {
+      fail(new Error("Inference request timed out"));
+    }, timeoutMs);
+
+    req.on("response", (res) => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
+      }
+
       const remote = res.socket.remoteAddress;
       if (!remote || isBlockedAddress(remote, target.allowLoopback)) {
         res.resume();
-        reject(new Error("Base URL resolves to a blocked address"));
+        fail(new Error("Base URL resolves to a blocked address"));
         return;
       }
 
       const chunks: Buffer[] = [];
+      const onDrop = () => fail(new Error("Inference endpoint closed the connection"));
       res.on("data", (chunk) => chunks.push(chunk as Buffer));
+      res.on("aborted", onDrop);
+      res.on("error", onDrop);
+      res.on("close", () => {
+        if (!res.complete) onDrop();
+      });
       res.on("end", () => {
-        const responseHeaders = new Headers();
-        for (const [key, value] of Object.entries(res.headers)) {
-          if (typeof value === "string") responseHeaders.set(key, value);
-          else if (Array.isArray(value)) responseHeaders.set(key, value.join(", "));
+        try {
+          const response = responseFromIncoming(
+            res.statusCode ?? 502,
+            headersFromIncoming(res.headers),
+            Buffer.concat(chunks),
+          );
+          finish(() => resolve(response));
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error("Inference endpoint returned an invalid status"));
         }
-        resolve(
-          new Response(Buffer.concat(chunks), {
-            status: res.statusCode ?? 502,
-            headers: responseHeaders,
-          }),
-        );
       });
     });
-    req.on("error", reject);
+    req.on("timeout", () => fail(new Error("Inference request timed out")));
+    req.on("error", (error) => fail(error));
+    req.setTimeout(timeoutMs);
     req.write(body);
     req.end();
   });
@@ -256,11 +340,18 @@ async function requestPinned(
   target: SafeTarget,
   headers: Record<string, string>,
   body: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<Response> {
+  const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
   for (const pinned of target.addresses) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || signal?.aborted) {
+      throw new Error("Inference request timed out");
+    }
     try {
-      return await requestPinnedAddress(target, pinned, headers, body);
+      return await requestPinnedAddress(target, pinned, headers, body, remaining, signal);
     } catch (error) {
       lastError = error;
       if (error instanceof Error && /blocked address/.test(error.message)) {
@@ -273,22 +364,39 @@ async function requestPinned(
 
 export async function postInference(
   baseUrl: string,
-  init: { apiKey: string; body: string },
+  init: { apiKey: string; body: string; timeoutMs?: number; signal?: AbortSignal },
 ): Promise<Response> {
   const allowLoopback = userEnteredLoopbackUrl(baseUrl);
   let currentUrl = chatCompletionsUrl(baseUrl);
-  const originalHostname = hostnameOf(new URL(currentUrl));
+  const original = new URL(currentUrl);
+  const timeoutMs = init.timeoutMs ?? PROVIDER_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || init.signal?.aborted) {
+      throw new Error("Inference request timed out");
+    }
+
+    const current = new URL(currentUrl);
+    if (isHttpsDowngrade(original.protocol, current.protocol)) {
+      throw new Error("Inference endpoint redirected from HTTPS to HTTP");
+    }
+
     const target = await resolveSafeTarget(currentUrl, allowLoopback);
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };
-    if (shouldSendInferenceAuth(originalHostname, target.hostname)) {
+    if (
+      shouldSendInferenceAuth(
+        { protocol: original.protocol, hostname: hostnameOf(original) },
+        { protocol: current.protocol, hostname: target.hostname },
+      )
+    ) {
       headers.Authorization = `Bearer ${init.apiKey}`;
     }
 
-    const response = await requestPinned(target, headers, init.body);
+    const response = await requestPinned(target, headers, init.body, remaining, init.signal);
     if (response.status < 300 || response.status >= 400) {
       return response;
     }

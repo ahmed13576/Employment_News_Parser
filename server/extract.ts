@@ -14,13 +14,17 @@ export interface ExtractRequest {
 
 export type Extractor = (request: ExtractRequest) => Promise<JobNotification[]>;
 
-async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+async function withTimeout<T>(run: (signal: AbortSignal) => Promise<T>, label: string): Promise<T> {
+  const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      promise,
+      run(controller.signal),
       new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out`)), PROVIDER_TIMEOUT_MS);
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error(`${label} timed out`));
+        }, PROVIDER_TIMEOUT_MS);
       }),
     ]);
   } finally {
@@ -42,7 +46,7 @@ function messageText(content: unknown): string {
     .join("");
 }
 
-async function extractOnce(request: ExtractRequest): Promise<JobNotification[]> {
+async function extractOnce(request: ExtractRequest, signal: AbortSignal): Promise<JobNotification[]> {
   const inference = requireInferenceConfig(request.inference);
   const pdfBuffer = Buffer.from(request.base64Pdf, "base64");
   const documentText = await extractPdfText(pdfBuffer, request.pageNumbers);
@@ -52,6 +56,8 @@ async function extractOnce(request: ExtractRequest): Promise<JobNotification[]> 
 
   const response = await postInference(inference.baseUrl, {
     apiKey: inference.apiKey,
+    timeoutMs: PROVIDER_TIMEOUT_MS,
+    signal,
     body: JSON.stringify({
       model: inference.model,
       temperature: inference.temperature,
@@ -66,7 +72,7 @@ async function extractOnce(request: ExtractRequest): Promise<JobNotification[]> 
   });
 
   const rawBody = await response.text();
-  if (!response.ok) {
+  if (!response.ok || response.status === 204 || response.status === 205 || response.status === 304) {
     throw new Error(`Inference endpoint error (${response.status})`);
   }
 
@@ -87,7 +93,7 @@ export const extractFromPdf: Extractor = async (request) => {
   let lastError: unknown;
   for (let attempt = 0; attempt <= PROVIDER_RETRIES; attempt++) {
     try {
-      return await withTimeout(extractOnce(request), "Inference request");
+      return await withTimeout((signal) => extractOnce(request, signal), "Inference request");
     } catch (error) {
       lastError = error;
       if (attempt < PROVIDER_RETRIES) {

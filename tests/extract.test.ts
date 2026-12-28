@@ -13,6 +13,7 @@ import {
   assertSafeRequestUrl,
   chatCompletionsUrl,
   requireInferenceConfig,
+  postInference,
   resolveSafeTarget,
   shouldSendInferenceAuth,
   unwrapMappedIpv4,
@@ -82,8 +83,27 @@ describe("inference config", () => {
   });
 
   it("keeps the API key on a same-host redirect and drops it for a different host", () => {
-    assert.equal(shouldSendInferenceAuth("api.example.com", "api.example.com"), true);
-    assert.equal(shouldSendInferenceAuth("api.example.com", "other.example.com"), false);
+    assert.equal(
+      shouldSendInferenceAuth(
+        { protocol: "http:", hostname: "api.example.com" },
+        { protocol: "https:", hostname: "api.example.com" },
+      ),
+      true,
+    );
+    assert.equal(
+      shouldSendInferenceAuth(
+        { protocol: "https:", hostname: "api.example.com" },
+        { protocol: "http:", hostname: "api.example.com" },
+      ),
+      false,
+    );
+    assert.equal(
+      shouldSendInferenceAuth(
+        { protocol: "https:", hostname: "api.example.com" },
+        { protocol: "https:", hostname: "other.example.com" },
+      ),
+      false,
+    );
   });
 
   it("allows loopback only when the entered URL is loopback", () => {
@@ -430,6 +450,161 @@ describe("extractFromPdf", () => {
       });
       await new Promise<void>((resolve, reject) => {
         httpsServer.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("fails a 204 response without crashing", async () => {
+    const empty = createServer((_req, res) => {
+      res.statusCode = 204;
+      res.end();
+    });
+    await new Promise<void>((resolve) => empty.listen(0, "127.0.0.1", () => resolve()));
+    const address = empty.address() as AddressInfo;
+    try {
+      const pdf = await makePdf(1, "UPSC recruitment Officer");
+      await assert.rejects(
+        () =>
+          extractFromPdf({
+            base64Pdf: pdf.toString("base64"),
+            prompt: "Extract jobs",
+            inference: {
+              baseUrl: `http://127.0.0.1:${address.port}/v1`,
+              apiKey: "session-secret-key",
+              model: "local-model",
+              temperature: 0.2,
+              maxTokens: 2048,
+            },
+          }),
+        /Inference endpoint error \(204\)/,
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        empty.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("times out a stalled inference socket and closes it", async () => {
+    let closed = false;
+    const stalled = createServer((req) => {
+      req.on("close", () => {
+        closed = true;
+      });
+    });
+    await new Promise<void>((resolve) => stalled.listen(0, "127.0.0.1", () => resolve()));
+    const address = stalled.address() as AddressInfo;
+    try {
+      await assert.rejects(
+        () =>
+          postInference(`http://127.0.0.1:${address.port}/v1`, {
+            apiKey: "session-secret-key",
+            body: "{}",
+            timeoutMs: 250,
+          }),
+        /timed out/,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(closed, true);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        stalled.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("fails immediately when the upstream response is aborted", async () => {
+    const dropping = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write('{"choices":[');
+      res.destroy();
+    });
+    await new Promise<void>((resolve) => dropping.listen(0, "127.0.0.1", () => resolve()));
+    const address = dropping.address() as AddressInfo;
+    try {
+      await assert.rejects(
+        () =>
+          postInference(`http://127.0.0.1:${address.port}/v1`, {
+            apiKey: "session-secret-key",
+            body: "{}",
+            timeoutMs: 2000,
+          }),
+        /closed the connection|socket hang up|timed out/,
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        dropping.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it("does not follow an HTTPS redirect to HTTP or send the API key", async () => {
+    const certDir = mkdtempSync(join(tmpdir(), "parser-downgrade-"));
+    const keyPath = join(certDir, "key.pem");
+    const certPath = join(certDir, "cert.pem");
+    execFileSync("openssl", [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-nodes",
+      "-subj",
+      "/CN=127.0.0.1",
+    ]);
+
+    let httpAuth = "unset";
+    let httpBody = "";
+    const httpTarget = createServer((req, res) => {
+      httpAuth = String(req.headers.authorization || "");
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk) => chunks.push(chunk as Buffer));
+      req.on("end", () => {
+        httpBody = Buffer.concat(chunks).toString("utf8");
+        res.end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => httpTarget.listen(0, "127.0.0.1", () => resolve()));
+    const httpPort = (httpTarget.address() as AddressInfo).port;
+
+    const httpsRedirector = createHttpsServer(
+      { key: readFileSync(keyPath), cert: readFileSync(certPath) },
+      (_req, res) => {
+        res.statusCode = 307;
+        res.setHeader("Location", `http://127.0.0.1:${httpPort}/v1/chat/completions`);
+        res.end();
+      },
+    );
+    await new Promise<void>((resolve) => httpsRedirector.listen(0, "127.0.0.1", () => resolve()));
+    const httpsPort = (httpsRedirector.address() as AddressInfo).port;
+
+    const previousTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    try {
+      await assert.rejects(
+        () =>
+          postInference(`https://127.0.0.1:${httpsPort}/v1`, {
+            apiKey: "session-secret-key",
+            body: '{"secret":"document-text"}',
+            timeoutMs: 2000,
+          }),
+        /HTTPS to HTTP/,
+      );
+      assert.equal(httpAuth, "unset");
+      assert.equal(httpBody, "");
+    } finally {
+      if (previousTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previousTls;
+      await new Promise<void>((resolve, reject) => {
+        httpsRedirector.close((err) => (err ? reject(err) : resolve()));
+      });
+      await new Promise<void>((resolve, reject) => {
+        httpTarget.close((err) => (err ? reject(err) : resolve()));
       });
     }
   });
