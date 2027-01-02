@@ -1,25 +1,30 @@
-import type { ApiProvider, GeminiModel, JobNotification } from "@shared/schema";
+import type { InferenceConfig, JobNotification } from "@shared/schema";
+import { postInference, requireInferenceConfig } from "./inference";
 import { PROVIDER_RETRIES, PROVIDER_TIMEOUT_MS } from "./limits";
 import { parseJsonResponse } from "./parse";
+import { extractPdfText } from "./pdf";
 import { publicErrorMessage } from "./redact";
 
 export interface ExtractRequest {
   base64Pdf: string;
   prompt: string;
-  apiKey: string;
-  provider: ApiProvider;
-  geminiModel?: GeminiModel;
+  inference: InferenceConfig;
+  pageNumbers?: number[];
 }
 
 export type Extractor = (request: ExtractRequest) => Promise<JobNotification[]>;
 
-async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+async function withTimeout<T>(run: (signal: AbortSignal) => Promise<T>, label: string): Promise<T> {
+  const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      promise,
+      run(controller.signal),
       new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out`)), PROVIDER_TIMEOUT_MS);
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error(`${label} timed out`));
+        }, PROVIDER_TIMEOUT_MS);
       }),
     ]);
   } finally {
@@ -27,168 +32,68 @@ async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   }
 }
 
-async function extractWithAnthropic(
-  base64Pdf: string,
-  prompt: string,
-  apiKey: string,
-): Promise<JobNotification[]> {
-  const { default: Anthropic } = await import("@anthropic-ai/sdk");
-  const client = new Anthropic({ apiKey });
-
-  const response = await client.messages.create({
-    model: "claude-sonnet-4-20250514",
-    max_tokens: 8192,
-    messages: [
-      {
-        role: "user",
-        content: [
-          {
-            type: "document",
-            source: {
-              type: "base64",
-              media_type: "application/pdf",
-              data: base64Pdf,
-            },
-          },
-          { type: "text", text: prompt },
-        ],
-      },
-    ],
-  });
-
-  const text = response.content[0]?.type === "text" ? response.content[0].text : "";
-  return parseJsonResponse(text);
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object" && "text" in part && typeof part.text === "string") {
+        return part.text;
+      }
+      return "";
+    })
+    .join("");
 }
 
-async function extractWithGemini(
-  base64Pdf: string,
-  prompt: string,
-  apiKey: string,
-  geminiModel?: GeminiModel,
-): Promise<JobNotification[]> {
-  const modelName = geminiModel || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+async function extractOnce(request: ExtractRequest, signal: AbortSignal): Promise<JobNotification[]> {
+  const inference = requireInferenceConfig(request.inference);
+  const pdfBuffer = Buffer.from(request.base64Pdf, "base64");
+  const documentText = await extractPdfText(pdfBuffer, request.pageNumbers);
+  if (!documentText.replace(/--- Page \d+ ---/g, "").trim()) {
+    throw new Error("Could not read text from this PDF batch. Try a text-based Employment News PDF.");
+  }
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey,
-    },
+  const response = await postInference(inference.baseUrl, {
+    apiKey: inference.apiKey,
+    timeoutMs: PROVIDER_TIMEOUT_MS,
+    signal,
     body: JSON.stringify({
-      contents: [
+      model: inference.model,
+      temperature: inference.temperature,
+      max_tokens: inference.maxTokens,
+      messages: [
         {
-          parts: [
-            {
-              inline_data: {
-                mime_type: "application/pdf",
-                data: base64Pdf,
-              },
-            },
-            { text: prompt },
-          ],
+          role: "user",
+          content: `${request.prompt}\n\nDocument text:\n${documentText}`,
         },
       ],
-      generationConfig: {
-        maxOutputTokens: 8192,
-        temperature: 0.1,
-      },
     }),
   });
 
-  if (!response.ok) {
-    const errorBody = await response.text();
-    let errorMsg = `Gemini API error (${response.status})`;
-    try {
-      const parsed = JSON.parse(errorBody);
-      errorMsg = parsed?.error?.message || errorMsg;
-    } catch {
-      // Keep the status-based message.
-    }
-    throw new Error(publicErrorMessage(errorMsg));
+  const rawBody = await response.text();
+  if (!response.ok || response.status === 204 || response.status === 205 || response.status === 304) {
+    throw new Error(`Inference endpoint error (${response.status})`);
   }
 
-  const data = await response.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-
-  if (!text) {
-    const finishReason = data?.candidates?.[0]?.finishReason;
-    if (finishReason === "SAFETY") {
-      throw new Error("Gemini blocked the request due to safety filters. Try a different model.");
-    }
-    return [];
+  let data: { choices?: Array<{ message?: { content?: unknown } }> };
+  try {
+    data = JSON.parse(rawBody) as { choices?: Array<{ message?: { content?: unknown } }> };
+  } catch {
+    throw new Error("Inference endpoint returned a non-JSON response");
   }
 
+  const text = messageText(data?.choices?.[0]?.message?.content);
   return parseJsonResponse(text);
 }
 
-async function extractWithOpenAI(
-  base64Pdf: string,
-  prompt: string,
-  apiKey: string,
-): Promise<JobNotification[]> {
-  const { default: OpenAI } = await import("openai");
-  const client = new OpenAI({ apiKey });
-
-  const pdfBuffer = Buffer.from(base64Pdf, "base64");
-  const blob = new Blob([pdfBuffer], { type: "application/pdf" });
-  const file = await client.files.create({
-    file: new File([blob], "page.pdf", { type: "application/pdf" }),
-    purpose: "assistants",
-  });
-
-  try {
-    const response = await client.responses.create({
-      model: "gpt-4o",
-      input: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "input_file",
-              file_id: file.id,
-            },
-            { type: "input_text", text: prompt },
-          ],
-        },
-      ],
-    });
-    const output = response.output[0];
-    const text =
-      output && "content" in output && Array.isArray(output.content)
-        ? ((output.content[0] as { text?: string } | undefined)?.text ?? "")
-        : "";
-    return parseJsonResponse(text);
-  } finally {
-    await client.files.delete(file.id).catch(() => {});
-  }
-}
-
-async function extractOnce(request: ExtractRequest): Promise<JobNotification[]> {
-  switch (request.provider) {
-    case "anthropic":
-      return extractWithAnthropic(request.base64Pdf, request.prompt, request.apiKey);
-    case "google":
-      return extractWithGemini(
-        request.base64Pdf,
-        request.prompt,
-        request.apiKey,
-        request.geminiModel,
-      );
-    case "openai":
-      return extractWithOpenAI(request.base64Pdf, request.prompt, request.apiKey);
-    default: {
-      const exhaustive: never = request.provider;
-      throw new Error(`Unsupported provider: ${exhaustive}`);
-    }
-  }
-}
-
 export const extractFromPdf: Extractor = async (request) => {
+  requireInferenceConfig(request.inference);
+
   let lastError: unknown;
   for (let attempt = 0; attempt <= PROVIDER_RETRIES; attempt++) {
     try {
-      return await withTimeout(extractOnce(request), "Provider request");
+      return await withTimeout((signal) => extractOnce(request, signal), "Inference request");
     } catch (error) {
       lastError = error;
       if (attempt < PROVIDER_RETRIES) {
@@ -196,5 +101,5 @@ export const extractFromPdf: Extractor = async (request) => {
       }
     }
   }
-  throw new Error(publicErrorMessage(lastError, "Provider request failed"));
+  throw new Error(publicErrorMessage(lastError, "Inference request failed"));
 };

@@ -26,6 +26,15 @@ after(async () => {
   });
 });
 
+async function uploadPdf() {
+  const pdf = await makePdf(1);
+  const form = new FormData();
+  form.append("pdf", new Blob([pdf], { type: "application/pdf" }), "issue.pdf");
+  const upload = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: form });
+  assert.equal(upload.status, 200);
+  return upload.json() as Promise<{ jobId: string }>;
+}
+
 describe("HTTP API", () => {
   it("reports health", async () => {
     const res = await fetch(`${baseUrl}/api/health`);
@@ -43,37 +52,47 @@ describe("HTTP API", () => {
     assert.match(body.error, /PDF/);
   });
 
-  it("uploads a PDF and rejects process without a key", async () => {
-    const pdf = await makePdf(1);
-    const form = new FormData();
-    form.append("pdf", new Blob([pdf], { type: "application/pdf" }), "issue.pdf");
-    const upload = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: form });
-    assert.equal(upload.status, 200);
-    const { jobId } = await upload.json();
+  it("uploads a PDF and rejects process without endpoint, key, or model", async () => {
+    const { jobId } = await uploadPdf();
     assert.match(jobId, /^[0-9a-f-]{36}$/i);
 
-    const processRes = await fetch(`${baseUrl}/api/process/${jobId}`, {
+    const missingAll = await fetch(`${baseUrl}/api/process/${jobId}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: "google" }),
+      body: JSON.stringify({}),
     });
-    assert.equal(processRes.status, 400);
+    assert.equal(missingAll.status, 400);
+
+    const missingKey = await fetch(`${baseUrl}/api/process/${jobId}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        baseUrl: "http://127.0.0.1:9/v1",
+        model: "test-model",
+      }),
+    });
+    assert.equal(missingKey.status, 400);
+
+    const missingModel = await fetch(`${baseUrl}/api/process/${jobId}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        baseUrl: "http://127.0.0.1:9/v1",
+        apiKey: "test-key-123",
+      }),
+    });
+    assert.equal(missingModel.status, 400);
   });
 
-  it("rejects an unknown Gemini model", async () => {
-    const pdf = await makePdf(1);
-    const form = new FormData();
-    form.append("pdf", new Blob([pdf], { type: "application/pdf" }), "issue.pdf");
-    const upload = await fetch(`${baseUrl}/api/upload`, { method: "POST", body: form });
-    const { jobId } = await upload.json();
-
+  it("rejects a non-http base URL", async () => {
+    const { jobId } = await uploadPdf();
     const processRes = await fetch(`${baseUrl}/api/process/${jobId}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        provider: "google",
-        apiKey: "AIzaSyDummyKeyValue1234567890",
-        geminiModel: "../evil",
+        baseUrl: "file:///etc/passwd",
+        apiKey: "test-key-123",
+        model: "test-model",
       }),
     });
     assert.equal(processRes.status, 400);

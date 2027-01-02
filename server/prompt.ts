@@ -3,7 +3,7 @@ export function buildExtractionPrompt(fieldFilter?: string): string {
 
   return `You are an expert OCR and data extraction system analyzing pages from India's "Employment News" weekly government publication.
 
-Analyze the provided PDF page(s) and extract ALL job notifications/recruitment advertisements found.
+Analyze the provided Employment News page text and extract ALL job notifications/recruitment advertisements found.
 
 IMPORTANT RULES:
 - ONLY extract actual job/recruitment advertisements. Skip editorial articles, opinion pieces, career guidance articles, and general informational content.

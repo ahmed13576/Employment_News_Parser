@@ -5,7 +5,7 @@ import { processRequestSchema } from "@shared/schema";
 import { createJob, getJob, sendProgress } from "./jobs";
 import { MAX_PDF_BYTES } from "./limits";
 import { isPdfBuffer, loadPdf } from "./pdf";
-import { processJobAsync } from "./process-job";
+import { processJobAsync, retryFailedPagesAsync } from "./process-job";
 import { publicErrorMessage } from "./redact";
 import { asyncHandler, jsonError } from "./security";
 
@@ -97,7 +97,11 @@ export function registerRoutes(app: Express): void {
         return jsonError(res, 400, fromZodError(parsed.error).message);
       }
 
-      const { apiKey, provider, fieldFilter, geminiModel } = parsed.data;
+      if (!job.pdfBuffer.length) {
+        return jsonError(res, 400, "The source PDF is no longer available. Upload the PDF again.");
+      }
+
+      const { baseUrl, apiKey, model, temperature, maxTokens, fieldFilter } = parsed.data;
       job.status = "processing";
       job.fieldFilter = fieldFilter;
       job.results = [];
@@ -105,7 +109,56 @@ export function registerRoutes(app: Express): void {
       job.error = undefined;
 
       const jobId = routeParam(req.params.jobId);
-      processJobAsync(jobId, apiKey, provider, fieldFilter, geminiModel).catch((err) => {
+      processJobAsync(
+        jobId,
+        { baseUrl, apiKey, model, temperature, maxTokens },
+        fieldFilter,
+      ).catch((err) => {
+        const current = getJob(jobId);
+        if (current && current.status !== "error") {
+          current.status = "error";
+          current.error = publicErrorMessage(err);
+          sendProgress(current, "error", { message: current.error });
+        }
+      });
+
+      return res.json({ status: "started" });
+    }),
+  );
+
+  app.post(
+    "/api/retry/:jobId",
+    asyncHandler(async (req, res) => {
+      const job = getJob(routeParam(req.params.jobId));
+      if (!job) {
+        return jsonError(res, 404, "Job not found");
+      }
+      if (job.status === "processing") {
+        return jsonError(res, 409, "Job already processing");
+      }
+      if (job.status !== "completed" || job.pageErrors.length === 0) {
+        return jsonError(res, 400, "There are no failed pages to retry.");
+      }
+      if (!job.pdfBuffer.length) {
+        return jsonError(res, 400, "The source PDF is no longer available for retry.");
+      }
+
+      const parsed = processRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return jsonError(res, 400, fromZodError(parsed.error).message);
+      }
+
+      const { baseUrl, apiKey, model, temperature, maxTokens, fieldFilter } = parsed.data;
+      job.status = "processing";
+      job.fieldFilter = fieldFilter;
+      job.error = undefined;
+
+      const jobId = routeParam(req.params.jobId);
+      retryFailedPagesAsync(
+        jobId,
+        { baseUrl, apiKey, model, temperature, maxTokens },
+        fieldFilter,
+      ).catch((err) => {
         const current = getJob(jobId);
         if (current && current.status !== "error") {
           current.status = "error";
